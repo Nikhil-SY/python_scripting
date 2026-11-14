@@ -1,0 +1,271 @@
+Not exactly — there are at least five underlying instances spread across three Availability Zones.
+The AWS-managed EKS control plane separates the compute components (API servers) from the database components (etcd), and each has its own instance count.
+
+Breakdown of Control Plane Instances
+
+• etcd Instances (3 total): AWS provisions 3 etcd instances, placing one in each of the three Availability Zones to maintain database quorum and prevent split-brain issues.
+• API Server Instances (2+ total): AWS provisions a minimum of 2 API server instances across two different Availability Zones, though AWS automatically scales this number up if your cluster experiences heavy API traffic.
+
+Summary of Distribution
+
+• Total Minimum Instances: 5 instances (3 etcd + 2 API servers).
+• Availability Zones Used: 3 AZs (every AZ gets an etcd instance, and at least two of those AZs also get an API server instance).
+• Management: Because this is fully managed by AWS, these instances run in an AWS-owned VPC, so you will not see them in your EC2 console or pay per-instance charges for them.
+
+
+Yes, under the hood, they are Amazon EC2 instances, though you never see or manage them directly.
+AWS runs these EC2 instances inside its own private, AWS-managed VPC rather than inside your AWS account.
+
+How AWS Manages These Control Plane Instances
+
+• Hidden from Your Console: Because they live in an AWS-owned account, these EC2 instances will not appear in your EC2 dashboard.
+• Automatic Sizing and Scaling: AWS automatically chooses the EC2 instance types and scales them up or down based on your cluster's load. You cannot manually pick or resize them.
+• Flat-Rate Billing: You do not pay standard hourly EC2 rates for these control plane machines. Instead, AWS charges a flat hourly fee per EKS cluster regardless of how many underlying EC2 instances it spins up for your control plane.
+• VPC Connection: AWS connects this managed control plane to your VPC using Elastic Network Interfaces (ENIs), which are the only networking components you will actually see in your account.
+
+
+
+Yes, that is correct — etcd and the API server run on completely separate EC2 instances.
+In a self-managed Kubernetes cluster, people often run them together on the same "master" node to save money, which is called a stacked etcd topology. However, AWS uses an external etcd topology for EKS, isolating the database from the compute layer.
+
+Why AWS Separates Them
+
+• Independent Scaling: Heavy Kubernetes API traffic requires more CPU and memory on the API server instances, while a large number of cluster objects requires fast disk I/O on the etcd instances. Keeping them separate lets AWS scale or upgrade one without affecting the other.
+• Better Stability and Isolation: If a massive spike in API requests overwhelms an API server instance, it will not starve the etcd database of memory or disk performance, preventing cluster-wide outages.
+• Safer Maintenance and Upgrades: AWS can patch, replace, or reboot the API server instances independently of the etcd storage cluster, making Kubernetes version upgrades much safer.
+
+Where Other Control Plane Components Run
+
+• API Server Instances: Along with the Kubernetes API server (kube-apiserver), these EC2 instances also run the Scheduler (kube-scheduler) and the Controller Manager (kube-controller-manager).
+• etcd Instances: These EC2 instances are dedicated strictly to running the etcd key-value database to ensure fast, uninterrupted storage operations.
+
+
+
+During an Amazon EKS Kubernetes version upgrade, AWS performs a zero-downtime rolling update across these separate EC2 instances. Because etcd and the API servers are isolated, AWS upgrades them in distinct phases to keep your cluster running safely.
+
+Step-by-Step Control Plane Upgrade Process
+
+• Pre-Upgrade Safety Checks: Before changing any instances, EKS automatically runs compatibility checks on your cluster. It scans for deprecated APIs or add-on issues that could break after the upgrade.
+• Rolling Update of API Server Instances: AWS spins up new EC2 instances running the upgraded Kubernetes version (including kube-apiserver, kube-scheduler, and kube-controller-manager). Once the new instances pass health checks, AWS routes traffic to them and terminates the old instances one by one.
+• Rolling Update of etcd Instances: If the upgrade requires a newer version of etcd, AWS updates the three etcd instances one Availability Zone at a time. Keeping at least two etcd instances healthy at every step preserves quorum and prevents data loss.
+• Continuous Availability: Your existing workloads and pods continue running without interruption during the control plane upgrade. You might experience only brief, minor API latency while load balancers shift connections to the newly launched API server instances.
+
+What Happens Next (Your Responsibility)
+
+• Managed Add-ons: After the control plane finishes upgrading, you must trigger updates for EKS add-ons like CoreDNS, kube-proxy, and the Amazon VPC CNI plugin.
+• Worker Nodes: AWS does not automatically upgrade your worker nodes alongside the control plane. You must initiate a rolling upgrade for your managed node groups or Fargate pods to match the new Kubernetes version.
+
+
+
+After upgrading your EKS control plane, you must upgrade the remaining cluster components in a strict top-down order to avoid version mismatches and workload downtime.
+Kubernetes enforces a version skew policy where worker nodes and core networking components cannot be newer than the control plane. For example, if you upgrade your EKS cluster from Kubernetes 1.31 to 1.32, follow this exact sequence.
+
+Step-by-Step Post-Control Plane Upgrade Order
+
+• Step 1: Update the Amazon VPC CNI Plugin
+	• Why first: The VPC CNI handles pod IP addresses and networking. Upgrading it first ensures new worker nodes launch with the right network drivers.
+	• Example: Update the vpc-cni EKS add-on from version v1.18.x to the version compatible with Kubernetes 1.32 (such as v1.19.x).
+• Step 2: Update kube-proxy and CoreDNS
+	• Why second: kube-proxy manages network rules on nodes, while CoreDNS handles internal cluster DNS lookups. Updating them ensures service discovery works smoothly on the new version.
+	• Example: Update the kube-proxy and coredns EKS add-ons to their 1.32-compatible releases.
+• Step 3: Upgrade Worker Nodes (Managed Node Groups)
+	• Why third: Once networking and DNS add-ons match the control plane, your nodes are ready to move to the new Kubernetes version.
+	• Example: Trigger a rolling update on your Managed Node Group to move it from 1.31 to 1.32. EKS launches new 1.32 EC2 nodes, cordons and drains pods from the old 1.31 nodes, and terminates the old nodes.
+• Step 4: Update Third-Party Controllers and Helm Charts
+	• Why last: Tools like the AWS Load Balancer Controller, Karpenter, or Cluster Autoscaler talk directly to the Kubernetes API. Updating them last ensures their API calls match the new 1.32 server and nodes.
+	• Example: Upgrade the aws-load-balancer-controller Helm chart to a version that officially supports Kubernetes 1.32.
+
+Real-World Example: Upgrading an E-Commerce Cluster (1.31 → 1.32)
+
+Imagine you run a production e-commerce app with 3 replicas of a checkout-service pod across 3 worker nodes.
+1. Control Plane (Done by AWS): Your EKS control plane moves to 1.32. Your 3 worker nodes are still on 1.31, and your checkout app keeps running normally.
+2. Add-ons: You update vpc-cni, kube-proxy, and coredns via the AWS Console or Terraform. Existing pods experience zero downtime during this step.
+3. Node Group Rolling Update: You click Update on your Managed Node Group to move it to 1.32.
+	• EKS spins up Node 4 running Kubernetes 1.32.
+	• EKS marks Node 1 (1.31) as unschedulable and gracefully evicts checkout-service Pod 1.
+	• Pod 1 starts up on Node 4 (1.32), while Pods 2 and 3 continue serving customer traffic on Nodes 2 and 3.
+	• Once Pod 1 is healthy, EKS terminates Node 1 and repeats the process for Nodes 2 and 3.
+
+Key Safety Tip: Pod Disruption Budgets (PDBs)
+
+• Prevent Outages: Before upgrading worker nodes, ensure critical apps have a Pod Disruption Budget configured (for example, minAvailable: 2 out of 3 replicas).
+• How It Helps: A PDB stops EKS from draining more than one node at a time if doing so would drop your running app replicas below a safe threshold.
+If you'd like, let me know:
+• Are you using Managed Node Groups, Karpenter, or Fargate for your worker nodes?
+• Do you deploy upgrades via the AWS Console, Terraform, or eksctl?
+
+
+When managing EKS with Terraform and Managed Node Groups, you control the upgrade order by applying changes in targeted stages. Running a single terraform apply for everything at once can cause race conditions, so breaking it into sequential steps ensures zero downtime.
+
+Step 1: Upgrade the EKS Control Plane
+
+First, update only the cluster version so AWS upgrades the managed control plane before touching your add-ons or nodes.
+• Update your Terraform code: Change the version argument in your aws_eks_cluster resource (or cluster_version if using the terraform-aws-modules/eks/aws community module).
+• Run a targeted apply:bash
+terraform apply -target=aws_eks_cluster.main
+Use code with caution.
+(Or -target=module.eks.aws_eks_cluster.this[0] if using the community EKS module).
+
+Step 2: Update the EKS Managed Add-ons
+
+Next, update vpc-cni, kube-proxy, and coredns in order so your networking layer matches the new Kubernetes version.
+• Check compatible add-on versions: Run this AWS CLI command to find the default version for your new Kubernetes version (e.g., 1.32):bash
+aws eks describe-addon-versions --kubernetes-version 1.32 --addon-name vpc-cni --query 'addons[0].addonVersions[0].addonVersion'
+Use code with caution.
+• Update your Terraform code: Set the new addon_version values in your aws_eks_addon resources (or cluster_addons block) and set resolve_conflicts_on_update = "OVERWRITE".
+• Apply the add-ons in order:bash
+terraform apply -target=aws_eks_addon.vpc_cni
+terraform apply -target=aws_eks_addon.kube_proxy
+terraform apply -target=aws_eks_addon.coredns
+Use code with caution.
+
+Step 3: Upgrade the Managed Node Group
+
+Once the control plane and add-ons are updated, trigger the rolling replacement of your EC2 worker nodes.
+• Configure safe surge settings: In your aws_eks_node_group resource, ensure update_config is set so EKS replaces nodes gradually without dropping capacity.
+• Example Terraform configuration:hcl
+resource "aws_eks_node_group" "workers" {
+  cluster_name    = aws_eks_cluster.main.name
+  node_group_name = "general-workers"
+  node_role_arn   = aws_iam_role.node.arn
+  subnet_ids      = var.private_subnet_ids
+  version         = "1.32" # Update this from 1.31 to 1.32
+
+  scaling_config {
+    desired_size = 3
+    max_size     = 5
+    min_size     = 2
+  }
+
+  update_config {
+    max_unavailable = 1 # Upgrades one node at a time
+  }
+}
+Use code with caution.
+• Apply the node group change:bash
+terraform apply -target=aws_eks_node_group.workers
+Use code with caution.
+(Note: If you use a custom Launch Template with a hardcoded ami_id, update the AMI ID to the new Kubernetes version's EKS-optimized AMI before running apply).
+
+Step 4: Final Full Apply and Helm Controllers
+
+After the node group finishes rolling out, run a standard terraform apply without targets to catch any remaining dependent resources.
+• Verify state: Run terraform plan to confirm no unexpected drift remains.
+• Update Helm controllers: If you manage tools like aws-load-balancer-controller via Terraform's helm_release resource, bump their chart versions now and apply.
+If you'd like, let me know:
+• Are you using the official AWS Terraform provider resources (aws_eks_cluster) or the community EKS module (terraform-aws-modules/eks/aws)?
+• Are you using default EKS AMIs or a custom Launch Template?
+I can tailor the exact HCL snippet for your setup.
+
+When using the community EKS module (terraform-aws-modules/eks/aws) alongside a custom Launch Template, the upgrade process has one critical detail: you must update the AMI ID in your launch template, because EKS does not automatically update the Kubernetes version of a node group when a custom AMI is specified.
+Here is the exact Terraform structure and step-by-step execution plan for upgrading from 1.31 to 1.32.
+
+1. Recommended Terraform Configuration (main.tf)
+
+To avoid manually looking up AMI IDs every time you upgrade, use an AWS SSM Parameter data source to dynamically fetch the latest EKS-optimized AMI for your target version.
+hcl
+# Dynamically fetch the latest EKS-optimized AMI for the target Kubernetes version
+data "aws_ssm_parameter" "eks_ami" {
+  name = "/aws/service/eks/optimized-ami/${var.cluster_version}/amazon-linux-2023/x86_64/standard/recommended/image_id"
+}
+
+module "eks" {
+  source  = "terraform-aws-modules/eks/aws"
+  version = "~> 20.0"
+
+  cluster_name    = "prod-cluster"
+  cluster_version = var.cluster_version # Bump from "1.31" to "1.32"
+
+  vpc_id     = var.vpc_id
+  subnet_ids = var.private_subnets
+
+  # Step 2: Managed Add-ons
+  cluster_addons = {
+    vpc-cni = {
+      most_recent = true
+    }
+    kube-proxy = {
+      most_recent = true
+    }
+    coredns = {
+      most_recent = true
+    }
+  }
+
+  # Step 3: Managed Node Group with Custom Launch Template
+  eks_managed_node_groups = {
+    general = {
+      min_size     = 2
+      max_size     = 5
+      desired_size = 3
+
+      instance_types = ["m6i.large"]
+
+      # Custom Launch Template settings
+      create_launch_template = true
+      use_custom_launch_template = true
+      ami_id                 = data.aws_ssm_parameter.eks_ami.value
+
+      # Required when specifying a custom ami_id so EKS knows how to bootstrap nodes
+      enable_bootstrap_user_data = true
+
+      # Safe rolling update configuration
+      update_config = {
+        max_unavailable = 1
+      }
+
+      block_device_mappings = {
+        xvda = {
+          device_name = "/dev/xvda"
+          ebs = {
+            volume_size           = 50
+            volume_type           = "gp3"
+            encrypted             = true
+            delete_on_termination = true
+          }
+        }
+      }
+    }
+  }
+}
+Use code with caution.
+
+2. Step-by-Step Upgrade Commands
+
+Change cluster_version = "1.32" in your terraform.tfvars, then apply in three targeted stages.
+
+Stage 1: Upgrade the Control Plane
+
+Target only the EKS cluster resource so AWS upgrades the managed API servers and etcd first.
+bash
+terraform apply -target="module.eks.aws_eks_cluster.this[0]"
+Use code with caution.
+(Wait for this to complete—usually takes 10 to 15 minutes).
+
+Stage 2: Upgrade the Managed Add-ons
+
+Because most_recent = true is set in cluster_addons, targeting the add-ons map automatically updates vpc-cni, kube-proxy, and coredns to their 1.32-compatible versions.
+bash
+terraform apply -target="module.eks.aws_eks_addon.this"
+Use code with caution.
+
+Stage 3: Upgrade the Launch Template and Node Group
+
+Target the node group module. Terraform will first create a new Launch Template version with the new 1.32 AMI ID, and then trigger EKS to perform a rolling replacement of your worker nodes (max_unavailable = 1).
+bash
+terraform apply -target="module.eks.module.eks_managed_node_group"
+Use code with caution.
+
+Stage 4: Final Sync
+
+Run a full terraform apply without targets to ensure IAM policies, tags, or security group rules are completely aligned.
+bash
+terraform apply
+Use code with caution.
+
+Important Gotchas with Custom Launch Templates
+
+• Amazon Linux 2 vs. Amazon Linux 2023: If your existing nodes use Amazon Linux 2 (amazon-linux-2), note that AWS deprecated AL2 support starting in Kubernetes 1.33. Moving to amazon-linux-2023 (as shown in the SSM path above) uses nodeadm instead of bootstrap.sh, which enable_bootstrap_user_data = true in the v20+ community module handles automatically.
+• External Launch Templates: If you manage your aws_launch_template resource outside the EKS module and pass launch_template_id into eks_managed_node_groups, you must also set launch_template_version = aws_launch_template.custom.latest_version so EKS detects the new AMI version and triggers the node rollout.
+Are you managing the launch template inside the EKS module (as shown above) or passing an external launch_template_id? I can show you the exact version-trigger setup if it's external.
+
